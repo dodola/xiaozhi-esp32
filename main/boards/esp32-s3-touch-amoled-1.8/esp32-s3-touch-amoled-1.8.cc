@@ -19,10 +19,15 @@
 #include <driver/spi_master.h>
 #include "esp_io_expander_tca9554.h"
 #include "settings.h"
+#include "audio/audio_player.h"
 
 #include <esp_lcd_touch_ft5x06.h>
 #include <esp_lvgl_port.h>
 #include <lvgl.h>
+#include "sdmmc_cmd.h"
+#include "driver/sdspi_host.h"
+#include "esp_vfs_fat.h"
+#include <dirent.h>
 
 #define TAG "WaveshareEsp32s3TouchAMOLED1inch8"
 
@@ -156,7 +161,7 @@ private:
         esp_err_t ret = esp_io_expander_new_i2c_tca9554(codec_i2c_bus_, I2C_ADDRESS, &io_expander);
         if(ret != ESP_OK)
             ESP_LOGE(TAG, "TCA9554 create returned error");
-        ret = esp_io_expander_set_dir(io_expander, IO_EXPANDER_PIN_NUM_0 | IO_EXPANDER_PIN_NUM_1 |IO_EXPANDER_PIN_NUM_2, IO_EXPANDER_OUTPUT);
+        ret = esp_io_expander_set_dir(io_expander, IO_EXPANDER_PIN_NUM_0 | IO_EXPANDER_PIN_NUM_1 |IO_EXPANDER_PIN_NUM_2 | (1 << SD_CARD_CS_PIN_IO_EXPANDER), IO_EXPANDER_OUTPUT);
         ret |= esp_io_expander_set_dir(io_expander, IO_EXPANDER_PIN_NUM_4, IO_EXPANDER_INPUT);
         ESP_ERROR_CHECK(ret);
         ret = esp_io_expander_set_level(io_expander, IO_EXPANDER_PIN_NUM_0 | IO_EXPANDER_PIN_NUM_1|IO_EXPANDER_PIN_NUM_2, 1);
@@ -271,6 +276,62 @@ private:
     }
 
     // 初始化工具
+    void InitializeSdCard() {
+        sdmmc_card_t* card;
+        esp_vfs_fat_sdmmc_mount_config_t mount_config = {
+            .format_if_mount_failed = false,
+            .max_files = 5,
+            .allocation_unit_size = 16 * 1024
+        };
+
+        sdmmc_host_t host = SDSPI_HOST_DEFAULT();
+        host.slot = SD_SPI_HOST;
+        host.cs_cb = [](bool state, void* arg) {
+            WaveshareEsp32s3TouchAMOLED1inch8* board = (WaveshareEsp32s3TouchAMOLED1inch8*)arg;
+            if (state) {
+                board->sd_card_cs_deselect();
+            } else {
+                board->sd_card_cs_select();
+            }
+        };
+        host.user_arg = this;
+
+        spi_bus_config_t bus_cfg = {
+            .mosi_io_num = SD_CARD_MOSI_PIN,
+            .miso_io_num = SD_CARD_MISO_PIN,
+            .sclk_io_num = SD_CARD_SCLK_PIN,
+            .quadwp_io_num = -1,
+            .quadhd_io_num = -1,
+            .max_transfer_sz = 4096,
+        };
+        esp_err_t ret = spi_bus_initialize(SD_SPI_HOST, &bus_cfg, SDSPI_DEFAULT_DMA);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to initialize spi bus.");
+            return;
+        }
+
+        sdspi_device_config_t slot_config = SDSPI_DEVICE_CONFIG_DEFAULT();
+        slot_config.gpio_cs = GPIO_NUM_NC;
+        slot_config.host_id = SD_SPI_HOST;
+
+        ret = esp_vfs_fat_sdspi_mount("/sdcard", &host, &slot_config, &mount_config, &card);
+
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to mount filesystem.");
+        } else {
+            ESP_LOGI(TAG, "SDCard mounted.");
+        }
+    }
+
+    void sd_card_cs_select() {
+        esp_io_expander_set_level(io_expander, 1 << SD_CARD_CS_PIN_IO_EXPANDER, 0);
+    }
+
+    void sd_card_cs_deselect() {
+        esp_io_expander_set_level(io_expander, 1 << SD_CARD_CS_PIN_IO_EXPANDER, 1);
+    }
+
+    // 初始化工具
     void InitializeTools() {
         auto &mcp_server = McpServer::GetInstance();
         mcp_server.AddTool("self.system.reconfigure_wifi",
@@ -280,6 +341,32 @@ private:
                 ResetWifiConfiguration();
                 return true;
             });
+
+        // Add music player tool
+        std::string music_files;
+        DIR* dir = opendir("/sdcard/music");
+        if (dir) {
+            struct dirent* ent;
+            while ((ent = readdir(dir)) != NULL) {
+                if (ent->d_type == DT_REG) {
+                    music_files += ent->d_name;
+                    music_files += "\n";
+                }
+            }
+            closedir(dir);
+        }
+
+        if (!music_files.empty()) {
+            mcp_server.AddTool("self.player.play_music",
+                "Play a music file from the SD card. Available files:\n" + music_files,
+                PropertyList().Add("file_name", Property("The name of the music file to play.", true)),
+                [this](const PropertyList& properties) {
+                    std::string file_name = properties.Get("file_name")->GetString();
+                    std::string file_path = "/sdcard/music/" + file_name;
+                    AudioPlayer::GetInstance().Play(file_path.c_str());
+                    return true;
+                });
+        }
     }
 
 public:
@@ -290,6 +377,7 @@ public:
         InitializeTca9554();
         InitializeAxp2101();
         InitializeSpi();
+        InitializeSdCard();
         InitializeSH8601Display();
         InitializeTouch();
         InitializeButtons();
